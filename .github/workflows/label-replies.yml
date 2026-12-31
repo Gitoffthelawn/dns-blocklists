@@ -8,13 +8,25 @@ name: Label replies
 on:
   issues:
     types: [labeled]
+  # A label set by another workflow starts nothing here, so the domain check calls this workflow
+  # directly after it sets "already included". Also handy to send a reply by hand.
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Issue number
+        required: true
+        type: number
+      label:
+        description: Label to answer for, it must be set on the issue
+        required: true
+        type: string
 
 permissions: {}
 
 jobs:
   reply:
     # keeps the job from starting for any other label
-    if: contains(fromJSON('["already included", "dead", "ignored", "not-worth-it", "fixed-pending-release", "malicious/scam/phishing"]'), github.event.label.name)
+    if: github.event_name == 'workflow_dispatch' || contains(fromJSON('["already included", "dead", "ignored", "not-worth-it", "fixed-pending-release", "malicious/scam/phishing"]'), github.event.label.name)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -52,12 +64,22 @@ jobs:
               },
             };
 
-            const label = context.payload.label.name;
+            const { owner, repo } = context.repo;
+            const manual = context.eventName === 'workflow_dispatch';
+            const label = manual ? String(context.payload.inputs.label).trim() : context.payload.label.name;
+            const issue_number = manual ? Number(context.payload.inputs.issue) : context.payload.issue.number;
             const reply = replies[label.toLowerCase()];
             if (!reply) { core.info(`No reply for label "${label}"`); return; }
 
-            const { owner, repo } = context.repo;
-            const issue_number = context.payload.issue.number;
+            if (manual) {
+              // a direct call only answers an open issue that really carries the label
+              const { data: issue } = await github.rest.issues.get({ owner, repo, issue_number });
+              const has = issue.labels.some(l => (l.name ?? l).toLowerCase() === label.toLowerCase());
+              if (issue.pull_request || issue.state !== 'open' || !has) {
+                core.info(`#${issue_number} is not an open issue with the label "${label}", skipped`);
+                return;
+              }
+            }
             await github.rest.issues.createComment({ owner, repo, issue_number, body: reply.comment });
             if (reply.close) {
               await github.rest.issues.update({ owner, repo, issue_number, state: 'closed', state_reason: reply.close });

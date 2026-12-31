@@ -50,6 +50,8 @@ jobs:
     permissions:
       contents: read
       issues: write
+      # starts label-replies.yml after setting "already included", a label set by a workflow starts nothing
+      actions: write
     steps:
       - uses: actions/checkout@v7
         with:
