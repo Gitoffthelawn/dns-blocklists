@@ -3,6 +3,8 @@ name: Related issues
 # Finds earlier issues that mention the same domain(s) as a new or edited
 # Allowlist/Denylist request and links them in a single bot comment.
 # On edits the existing bot comment gets updated instead of adding a new one.
+# Open issues for the same domain are pointed out on top as a possible duplicate.
+# Issues that are closed or marked fixed-pending-release are left alone.
 
 on:
   issues:
@@ -42,6 +44,8 @@ jobs:
             const MAX_DOMAINS = 25;           // domains taken from one issue
             const MAX_QUERIES = 40;           // searches per run, domains and their parents together
             const MAX_PER_TERM = 10;          // issues listed per domain
+            const MAX_OPEN = 5;               // open issues pointed out on top
+            const MAX_CHARS = 60000;          // GitHub allows 65536 characters per comment
             const MAX_COMMENT_FETCHES = 40;   // protects the REST budget (1000 req/h for GITHUB_TOKEN)
             const SEARCH_PARENT = true;       // also search the parent domain (sub.example.com -> example.com)
             const POST_IF_EMPTY = false;      // post a comment even if nothing was found
@@ -62,6 +66,10 @@ jobs:
             const sleep = ms => new Promise(r => setTimeout(r, ms));
             const esc = s => s.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&');
             const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+            const labelNames = it => (it.labels || []).map(l => ((typeof l === 'string' ? l : l.name) || '').toLowerCase());
+            // once a fix is in, changes to the issue no longer count, so the comment is not touched either
+            const FIXED_LABEL = 'fixed-pending-release';
+            const manual = context.eventName === 'workflow_dispatch';
 
             const { owner, repo } = context.repo;
             let issue = context.payload.issue;
@@ -71,6 +79,7 @@ jobs:
               issue = (await github.rest.issues.get({ owner, repo, issue_number: n })).data;
               if (issue.pull_request) { core.info('That is a pull request, skipped.'); return; }
             }
+            if (!manual && labelNames(issue).includes(FIXED_LABEL)) { core.info(`"${FIXED_LABEL}" is set, skipped.`); return; }
 
             // ---------- undo defanging ----------
             // evil[.]com, evil(.)com, evil{.}com, evil[dot]com, evil\.com, hxxps[:]//evil[.]com
@@ -286,18 +295,46 @@ jobs:
               hits.set(q.term, (hits.get(q.term) || []).filter(h => !listedExact.has(h.item.number)));
             }
 
-            const total = new Set([...hits.values()].flat().map(h => h.item.number)).size;
+            // The search takes a while. If the issue got closed or marked as fixed in the meantime, leave it alone.
+            if (!manual) {
+              const fresh = await github.rest.issues.get({ owner, repo, issue_number: issue.number }).then(r => r.data).catch(() => null);
+              if (fresh && (fresh.state !== 'open' || labelNames(fresh).includes(FIXED_LABEL))) {
+                core.info('Issue was closed or marked as fixed in the meantime, nothing written.');
+                return;
+              }
+            }
+
+            const all = new Map([...hits.values()].flat().map(h => [h.item.number, h.item]));
+            const total = all.size;
             const existing = await findOwnComment();
 
             // ---------- build the comment ----------
-            const badge = it => it.state === 'open' ? '🟢 open'
-              : it.state_reason === 'not_planned' ? '⚪ closed (not planned)'
-              : '🟣 closed (completed)';
+            // labels that say how an earlier issue ended, the other labels are left out
+            const RESULT_LABELS = new Set(['already included', 'dead', 'ignored', 'not-worth-it', 'stale', 'duplicate', 'vendor-false-positive']);
+            const TYPE_NAME = { allow: 'allowlist request', deny: 'denylist request' };
+            // request type from the labels, for issues without them from the heading of the form
+            const typeOf = it => {
+              const names = labelNames(it);
+              if (names.includes('allow')) return 'allow';
+              if (names.includes('deny')) return 'deny';
+              if (/^#{1,6}[ \t]+Which domain\(s\) need to be unblocked/im.test(it.body || '')) return 'allow';
+              if (/^#{1,6}[ \t]+Which domain\(s\) should be blocked/im.test(it.body || '')) return 'deny';
+              return null;
+            };
+            // open issues first, then completed, then not planned
+            const rank = it => it.state === 'open' ? 0 : it.state_reason === 'not_planned' ? 2 : 1;
+            const statusOf = it => {
+              const closed = (it.closed_at || '').slice(0, 10);
+              const state = it.state === 'open' ? '🟢 open'
+                : `${it.state_reason === 'not_planned' ? '⚪ not planned' : '🟣 completed'}${closed ? ` ${closed}` : ''}`;
+              const result = labelNames(it).filter(n => RESULT_LABELS.has(n)).map(n => `\`${n}\``);
+              return [state, ...result].join(' · ');
+            };
             // shorten first, then escape, so no escape sequence gets cut in half;
             // @ and # are defused so titles can't ping people or create extra references
             const cleanTitle = t => {
               let s = (t || '').replace(/\s+/g, ' ').trim();
-              if (s.length > 90) s = s.slice(0, 87) + '...';
+              if (s.length > 70) s = s.slice(0, 67) + '...';
               return s
                 .replace(/[\\`*_[\]~|]/g, '\\$&')
                 .replace(/</g, '&lt;')
@@ -306,6 +343,29 @@ jobs:
             };
             const searchUrl = term =>
               `https://github.com/${owner}/${repo}/issues?q=${encodeURIComponent(`is:issue "${term}"`)}`;
+
+            // open issues that name one of the requested domains: same type is a possible duplicate,
+            // another type (a denylist request for a domain someone wants unblocked) is worth knowing too
+            const myType = typeOf(issue);
+            const openHits = new Map();
+            for (const q of runQueries.filter(q => q.kind === 'domain')) {
+              for (const h of hits.get(q.term) || []) {
+                if (h.item.state !== 'open') continue;
+                if (!openHits.has(h.item.number)) openHits.set(h.item.number, { item: h.item, terms: [] });
+                openHits.get(h.item.number).terms.push(q.term);
+              }
+            }
+            const openLines = [...openHits.values()]
+              .sort((a, b) => b.item.number - a.item.number)
+              .slice(0, MAX_OPEN)
+              .map(({ item, terms }) => {
+                const type = typeOf(item);
+                const names = terms.slice(0, 3).map(d => `\`${d}\``).join(', ') + (terms.length > 3 ? ` and ${terms.length - 3} more` : '');
+                const link = `[#${item.number}](${item.html_url})`;
+                return type && type === myType
+                  ? `**Possible duplicate:** ${link} is an open ${TYPE_NAME[type]} for ${names}.`
+                  : `**Open request:** ${link}${type ? ` (${TYPE_NAME[type]})` : ''} also mentions ${names}.`;
+              });
 
             const notes = [];
             const skipped = queries.length - runQueries.length;
@@ -327,28 +387,40 @@ jobs:
               return;
             }
 
+            const counts = [0, 0, 0];
+            for (const it of all.values()) counts[rank(it)]++;
+            const split = ['open', 'completed', 'not planned'].map((name, n) => (counts[n] ? `${counts[n]} ${name}` : '')).filter(Boolean).join(', ');
             const lines = [
               MARKER,
               '### Related issues',
               '',
-              `${total === 1 ? '1 earlier issue mentions' : `${total} earlier issues mention`} ${these}. Worth a quick look, the request may have been handled or declined before.`,
+              `${total === 1 ? '1 earlier issue mentions' : `${total} earlier issues mention`} ${these}: ${split}.`,
               '',
             ];
+            if (openLines.length) lines.push('> [!NOTE]', ...openLines.flatMap((l, n) => [...(n ? ['>'] : []), `> ${l}`]), '');
 
+            let size = lines.join('\n').length;
+            let left = 0; // domains that did not fit into the comment
             for (const q of runQueries) {
-              const found = (hits.get(q.term) || []).sort((a, b) => b.item.number - a.item.number);
+              const found = (hits.get(q.term) || []).sort((a, b) => rank(a.item) - rank(b.item) || b.item.number - a.item.number);
               if (!found.length) continue;
               const label = q.kind === 'parent' ? ` (parent domain of \`${q.child}\`)` : '';
-              lines.push(`**\`${q.term}\`**${label}`);
+              const part = [`**\`${q.term}\`**${label}`, '', '| Issue | Type | Status |', '| --- | --- | --- |'];
               for (const { item, where } of found.slice(0, MAX_PER_TERM)) {
-                const labels = (item.labels || []).map(l => `\`${l.name}\``).join(' ');
-                lines.push(`- [#${item.number}](${item.html_url}) ${cleanTitle(item.title)} · ${badge(item)}${labels ? ' · ' + labels : ''} · in ${where.join(', ')}`);
+                // where the domain was found only matters when it isn't in the issue itself
+                const inComments = where.length === 1 && where[0] === 'comments' ? ' · in comments' : '';
+                part.push(`| [#${item.number}](${item.html_url}) ${cleanTitle(item.title)}${inComments} | ${typeOf(item) || '-'} | ${statusOf(item)} |`);
               }
               if (found.length > MAX_PER_TERM) {
-                lines.push(`- ...and ${found.length - MAX_PER_TERM} more, [see all](${searchUrl(q.term)})`);
+                part.push('', `...and ${found.length - MAX_PER_TERM} more, [see all](${searchUrl(q.term)})`);
               }
-              lines.push('');
+              part.push('');
+              const chars = part.join('\n').length + 1;
+              if (size + chars > MAX_CHARS) { left++; continue; }
+              size += chars;
+              lines.push(...part);
             }
+            if (left) notes.push(`The comment would be too long, so the hits for ${plural(left, 'domain')} are not shown.`);
 
             // notes go above the footer, the footer stays the last line
             if (notes.length) lines.push('> [!NOTE]', `> ${notes.join(' ')}`, '');
